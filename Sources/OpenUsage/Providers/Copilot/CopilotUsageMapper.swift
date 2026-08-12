@@ -3,11 +3,13 @@ import Foundation
 struct CopilotMappedUsage: Equatable, Sendable {
     var plan: String?
     var lines: [MetricLine]
-    /// True for an org-managed (token-based-billing) seat whose response carried no usable per-seat
-    /// meters — the signal that the real usage lives in *organization* billing, where the provider
-    /// should look next. Kept as an explicit flag so the org lookup is never gated on the incidental
-    /// shape of `lines` (see issue #839: a placeholder `overage_permitted` used to sneak an
-    /// "Extra Usage: 0" row in and block the lookup).
+    /// True for an org-managed (token-based-billing) seat whose response carried no *percent* per-seat
+    /// meter — the signal that the real usage lives in *organization* billing, where the provider should
+    /// look next. Kept as an explicit flag so the org lookup is never gated on the incidental shape of
+    /// `lines` (see issue #839: a placeholder `overage_permitted` used to sneak an "Extra Usage: 0" row in
+    /// and block the lookup). `lines` isn't necessarily empty when this is `true`: the same placeholder can
+    /// still carry the user's own `credits_used`, shown as a personal Credits count (issue #1094) — the
+    /// provider must merge that with any org-billing lines rather than replace it.
     var isOrgManagedSeat: Bool = false
 }
 
@@ -71,10 +73,16 @@ enum CopilotUsageMapper {
         // dashboard still identifies the plan, instead of a loud error that drops it. A genuinely empty
         // or garbled payload (no token-based-billing marker) is a real problem and fails loudly.
         guard !lines.isEmpty else {
-            if ProviderParse.bool(body["token_based_billing"]) == true {
-                return CopilotMappedUsage(plan: plan, lines: [], isOrgManagedSeat: true)
+            guard ProviderParse.bool(body["token_based_billing"]) == true else {
+                throw CopilotUsageError.quotaUnavailable
             }
-            throw CopilotUsageError.quotaUnavailable
+            // The zero-entitlement placeholder still carries the user's own `credits_used` on some
+            // org-managed seats (see issue #1094) — real per-seat consumption exposed on the user-scoped
+            // endpoint, no org-admin rights needed. There's no entitlement to divide by, so it's shown as
+            // a plain count (same treatment as "Org Credits"), not a percentage. `isOrgManagedSeat` stays
+            // `true` either way so the org-billing lookup still runs for org owners/billing managers.
+            let personalLines = personalCreditsLines(premium)
+            return CopilotMappedUsage(plan: plan, lines: personalLines, isOrgManagedSeat: true)
         }
 
         return CopilotMappedUsage(plan: plan, lines: lines)
@@ -116,6 +124,24 @@ enum CopilotUsageMapper {
             resetsAt: resetsAt,
             periodDurationMs: periodMs
         )
+    }
+
+    /// The org-managed placeholder's `credits_used` as a personal Credits/Extra Usage fallback — used only
+    /// once the normal percent-based lines have all come back empty (see the `guard !lines.isEmpty` call
+    /// site). `entitlement` is 0 on this bucket, so there's no allotment to show a percentage against;
+    /// `credits_used` (real, positive) is shown as a plain count instead of leaving the card fully empty.
+    /// A genuinely unused seat (`credits_used` 0 or absent) still yields `[]` — a real zero here isn't
+    /// distinguishable from "no data on this bucket at all", so it stays "No data" rather than showing "0".
+    private static func personalCreditsLines(_ raw: Any?) -> [MetricLine] {
+        guard let snapshot = raw as? [String: Any],
+              let creditsUsed = ProviderParse.number(snapshot["credits_used"]),
+              creditsUsed > 0
+        else {
+            return []
+        }
+        var lines = [MetricLine.values(label: "Credits", values: [MetricValue(number: creditsUsed, kind: .count)])]
+        appendIfPresent(&lines, overageLine(snapshot))
+        return lines
     }
 
     /// "Extra Usage" — premium interactions consumed beyond the included Credits pool. Surfaced only once
